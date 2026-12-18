@@ -1,4 +1,4 @@
-const APP_VER = 'js-v117';
+const APP_VER = 'js-v118';
 const fallbackLocation = [38.2688, 140.8721]; // 仙台市（宮城県庁）
 const fallbackZoom = 10;
 const currentLocationZoom = 15;
@@ -1506,14 +1506,24 @@ let _surveyFolderId = null; // 調査の所属フォルダID
 let _surveyStartedAt = null;
 let _autoSaveTimer = null;
 
-/* IndexedDB ラッパー */
+/* IndexedDB ラッパー
+   Android対策: ブラウザが接続を閉じた（カメラアプリへの切替・メモリ不足など）場合に自動で開き直す。
+   書き込みはトランザクション完了まで待ち、容量不足などの失敗を確実に呼び出し元へ返す。 */
 const _IDB_NAME = 'miyagi-surveys', _IDB_STORE = 'surveys', _IDB_FOLDER_STORE = 'folders';
 let _idb = null;
+
+/* エラーを「名前: 内容」の文字列にする（画面表示用） */
+function _errText(e) {
+  if (!e) return '不明なエラー';
+  const n = e.name || '', m = e.message || '';
+  return n && m ? `${n}: ${m}` : (n || m || String(e));
+}
 
 function _openIDB() {
   if (_idb) return Promise.resolve(_idb);
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(_IDB_NAME, 2);
+    let req;
+    try { req = indexedDB.open(_IDB_NAME, 2); } catch (e) { reject(e); return; }
     req.onupgradeneeded = e => {
       const db = e.target.result;
       if (!db.objectStoreNames.contains(_IDB_STORE))
@@ -1521,73 +1531,80 @@ function _openIDB() {
       if (!db.objectStoreNames.contains(_IDB_FOLDER_STORE))
         db.createObjectStore(_IDB_FOLDER_STORE, { keyPath: 'id', autoIncrement: true });
     };
-    req.onsuccess = e => { _idb = e.target.result; resolve(_idb); };
-    req.onerror   = e => reject(e.target.error);
+    req.onsuccess = e => {
+      const db = e.target.result;
+      db.onclose = () => { if (_idb === db) _idb = null; };
+      db.onversionchange = () => { db.close(); if (_idb === db) _idb = null; };
+      _idb = db; resolve(db);
+    };
+    req.onerror   = e => reject(e.target.error || new Error('IndexedDB を開けません'));
+    req.onblocked = () => reject(new Error('IndexedDB が他のタブで使用中です。他のタブを閉じてください'));
   });
 }
-async function _idbPut(obj) {
-  const db = await _openIDB();
+/* fn(db) を実行。接続が閉じていた場合は開き直して1回だけやり直す */
+async function _idbRun(fn) {
+  for (let i = 0; ; i++) {
+    const db = await _openIDB();
+    try { return await fn(db); }
+    catch (e) {
+      const closed = e && (e.name === 'InvalidStateError' || e.name === 'TransactionInactiveError' || /clos/i.test(e.message || ''));
+      if (i === 0 && closed) { try { db.close(); } catch (_) {} _idb = null; continue; }
+      throw e;
+    }
+  }
+}
+/* 1つのトランザクションを実行し、完了（commit）まで待つ */
+function _idbTx(db, stores, mode, work) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(_IDB_STORE, 'readwrite');
-    const req = obj.id != null ? tx.objectStore(_IDB_STORE).put(obj) : tx.objectStore(_IDB_STORE).add(obj);
-    req.onsuccess = e => { obj.id = e.target.result; resolve(obj); };
-    req.onerror   = e => reject(e.target.error);
+    const tx = db.transaction(stores, mode);
+    let result;
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(tx.error || new Error('保存が中断されました'));
+    tx.onerror = () => {};   // 詳細は onabort で受ける
+    work(tx, v => { result = v; });
   });
 }
-async function _idbGetAll() {
-  const db = await _openIDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(_IDB_STORE, 'readonly').objectStore(_IDB_STORE).getAll();
-    req.onsuccess = e => resolve([...e.target.result].reverse());
-    req.onerror   = e => reject(e.target.error);
-  });
+function _idbPut(obj) {
+  return _idbRun(db => _idbTx(db, _IDB_STORE, 'readwrite', (tx, ret) => {
+    const st = tx.objectStore(_IDB_STORE);
+    const req = obj.id != null ? st.put(obj) : st.add(obj);
+    req.onsuccess = e => { obj.id = e.target.result; ret(obj); };
+  }));
 }
-async function _idbDelete(id) {
-  const db = await _openIDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(_IDB_STORE, 'readwrite').objectStore(_IDB_STORE).delete(id);
-    req.onsuccess = () => resolve();
-    req.onerror   = e => reject(e.target.error);
-  });
+function _idbGetAll() {
+  return _idbRun(db => _idbTx(db, _IDB_STORE, 'readonly', (tx, ret) => {
+    tx.objectStore(_IDB_STORE).getAll().onsuccess = e => ret([...e.target.result].reverse());
+  }));
 }
-async function _idbPutFolder(obj) {
-  const db = await _openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(_IDB_FOLDER_STORE, 'readwrite');
-    const req = obj.id != null ? tx.objectStore(_IDB_FOLDER_STORE).put(obj) : tx.objectStore(_IDB_FOLDER_STORE).add(obj);
-    req.onsuccess = e => { obj.id = e.target.result; resolve(obj); };
-    req.onerror   = e => reject(e.target.error);
-  });
+function _idbDelete(id) {
+  return _idbRun(db => _idbTx(db, _IDB_STORE, 'readwrite', tx => { tx.objectStore(_IDB_STORE).delete(id); }));
 }
-async function _idbGetAllFolders() {
-  const db = await _openIDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(_IDB_FOLDER_STORE, 'readonly').objectStore(_IDB_FOLDER_STORE).getAll();
-    req.onsuccess = e => resolve([...e.target.result]);
-    req.onerror   = e => reject(e.target.error);
-  });
+function _idbPutFolder(obj) {
+  return _idbRun(db => _idbTx(db, _IDB_FOLDER_STORE, 'readwrite', (tx, ret) => {
+    const st = tx.objectStore(_IDB_FOLDER_STORE);
+    const req = obj.id != null ? st.put(obj) : st.add(obj);
+    req.onsuccess = e => { obj.id = e.target.result; ret(obj); };
+  }));
 }
-async function _idbDeleteFolder(id) {
-  const db = await _openIDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(_IDB_FOLDER_STORE, 'readwrite').objectStore(_IDB_FOLDER_STORE).delete(id);
-    req.onsuccess = () => resolve();
-    req.onerror   = e => reject(e.target.error);
-  });
+function _idbGetAllFolders() {
+  return _idbRun(db => _idbTx(db, _IDB_FOLDER_STORE, 'readonly', (tx, ret) => {
+    tx.objectStore(_IDB_FOLDER_STORE).getAll().onsuccess = e => ret([...e.target.result]);
+  }));
+}
+function _idbDeleteFolder(id) {
+  return _idbRun(db => _idbTx(db, _IDB_FOLDER_STORE, 'readwrite', tx => { tx.objectStore(_IDB_FOLDER_STORE).delete(id); }));
 }
 async function _idbOrphanSurveys(folderId) {
-  const db = await _openIDB();
   const surveys = await _idbGetAll();
   const toUpdate = surveys.filter(s => s.folderId === folderId);
   if (!toUpdate.length) return;
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(_IDB_STORE, 'readwrite');
+  return _idbRun(db => _idbTx(db, _IDB_STORE, 'readwrite', tx => {
     const store = tx.objectStore(_IDB_STORE);
     for (const s of toUpdate) { s.folderId = null; store.put(s); }
-    tx.oncomplete = () => resolve();
-    tx.onerror = e => reject(e.target.error);
-  });
+  }));
 }
+/* ブラウザによる保存データの自動削除を避けるよう要求（対応ブラウザのみ） */
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
 
 /* 調査の保存（即時）。保存できたら true、保存するものが無ければ null、失敗したら例外 */
 async function _saveSurveyNow() {
@@ -1616,7 +1633,7 @@ function _autoSaveSurvey() {
       console.error('自動保存失敗:', e);
       if (Date.now() - _lastSaveErrToast > 10000) {
         _lastSaveErrToast = Date.now();
-        toast('⚠️ 保存に失敗しました: ' + (e && e.message ? e.message : e), 5000);
+        toast('⚠️ 保存に失敗しました\n' + _errText(e), 7000);
       }
     }
   }, 500);
@@ -1723,7 +1740,7 @@ async function _showSurveyManager() {
   let surveys, folders;
   try {
     [surveys, folders] = await Promise.all([_idbGetAll(), _idbGetAllFolders()]);
-  } catch (e) { console.error(e); toast('履歴の読み込みに失敗しました: ' + (e && e.message ? e.message : e), 5000); return; }
+  } catch (e) { console.error(e); toast('履歴の読み込みに失敗しました\n' + _errText(e), 7000); return; }
 
   const ov = document.createElement('div');
   ov.className = 'survey-overlay';
@@ -1833,7 +1850,7 @@ async function _showSurveyManager() {
           toast(`フォルダ「${name}」を作成しました`, 2000);
         } catch (e) {
           console.error(e);
-          toast('フォルダを作成できませんでした: ' + (e && e.message ? e.message : e), 5000);
+          toast('フォルダを作成できませんでした\n' + _errText(e), 7000);
         }
       };
       row.querySelector('#newFolderOk').onclick = doCreate;
@@ -1855,7 +1872,7 @@ async function _showSurveyManager() {
           ov.remove(); _buildTrackCtrl();
         } catch (e) {
           console.error(e);
-          toast('保存に失敗しました: ' + (e && e.message ? e.message : e), 5000);
+          toast('保存に失敗しました\n' + _errText(e), 7000);
         }
       };
     }
@@ -2024,7 +2041,7 @@ async function _exportFolderZip(surveys, folderName) {
     const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
     _downloadBlob(blob, `${folderName.replace(/[^\w぀-鿿]/g, '_')}_${new Date().toISOString().slice(0, 10)}.zip`);
     toast('ZIPを保存しました（端末のダウンロードに入ります）', 3000);
-  } catch (e) { toast('ZIP作成に失敗しました: ' + (e && e.message ? e.message : e), 5000); console.error(e); }
+  } catch (e) { toast('ZIP作成に失敗しました\n' + _errText(e), 7000); console.error(e); }
 }
 
 function _currentSeg() { return _trackSegments.length ? _trackSegments[_trackSegments.length - 1] : null; }
