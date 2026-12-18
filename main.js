@@ -1,4 +1,4 @@
-const APP_VER = 'js-v118';
+const APP_VER = 'js-v119';
 const fallbackLocation = [38.2688, 140.8721]; // 仙台市（宮城県庁）
 const fallbackZoom = 10;
 const currentLocationZoom = 15;
@@ -1565,6 +1565,7 @@ function _idbTx(db, stores, mode, work) {
   });
 }
 function _idbPut(obj) {
+  if (obj.id == null) delete obj.id;
   return _idbRun(db => _idbTx(db, _IDB_STORE, 'readwrite', (tx, ret) => {
     const st = tx.objectStore(_IDB_STORE);
     const req = obj.id != null ? st.put(obj) : st.add(obj);
@@ -1580,6 +1581,7 @@ function _idbDelete(id) {
   return _idbRun(db => _idbTx(db, _IDB_STORE, 'readwrite', tx => { tx.objectStore(_IDB_STORE).delete(id); }));
 }
 function _idbPutFolder(obj) {
+  if (obj.id == null) delete obj.id;
   return _idbRun(db => _idbTx(db, _IDB_FOLDER_STORE, 'readwrite', (tx, ret) => {
     const st = tx.objectStore(_IDB_FOLDER_STORE);
     const req = obj.id != null ? st.put(obj) : st.add(obj);
@@ -1610,7 +1612,6 @@ try { if (navigator.storage && navigator.storage.persist) navigator.storage.pers
 async function _saveSurveyNow() {
   if (!_surveyName && !_totalPoints() && !_waypoints.length) return null;
   const survey = {
-    id: _surveyId ?? undefined,
     name: _surveyName || new Date().toLocaleString('ja-JP'),
     folderId: _surveyFolderId ?? null,
     startedAt: _surveyStartedAt || new Date().toISOString(),
@@ -1618,6 +1619,8 @@ async function _saveSurveyNow() {
     segments: _trackSegments.map(s => s.map(p => ({ lat: p.lat, lng: p.lng, ts: p.ts }))),
     waypoints: _waypoints.map(w => ({ lat: w.lat, lng: w.lng, comment: w.comment, ts: w.ts, photoData: w.photoData || null })),
   };
+  // id は「あるときだけ」付ける。値が undefined の id を持たせると Chrome(Android) は DataError で保存を拒否する
+  if (_surveyId != null) survey.id = _surveyId;
   const saved = await _idbPut(survey);
   _surveyId = saved.id;
   return true;
