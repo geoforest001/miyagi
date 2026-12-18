@@ -658,6 +658,13 @@ table.xl-popup .xl-row th { color: #0066ff; }
 .survey-overlay {
   position: fixed; inset: 0; background: rgba(0,0,0,0.45);
   z-index: 12000; display: flex; align-items: center; justify-content: center;
+  overflow-y: auto;
+}
+/* スマホ: ソフトキーボードで下側が隠れないよう、ダイアログを画面上側に寄せる */
+@media (max-width: 600px) {
+  .survey-overlay { align-items: flex-start; padding-top: max(12px, env(safe-area-inset-top, 0px)); }
+  .survey-history-box { max-height: 70vh; max-height: 70dvh; }
+  .survey-hbtn { padding: 8px 14px; font-size: 13px; }
 }
 .survey-dialog {
   background: #fff; border-radius: 14px; padding: 20px 22px;
@@ -679,7 +686,7 @@ table.xl-popup .xl-row th { color: #0066ff; }
 /* 調査履歴モーダル */
 .survey-history-box {
   background: #fff; border-radius: 14px; padding: 18px 18px 14px;
-  width: min(420px, 95vw); max-height: 80vh;
+  width: min(420px, 95vw); max-height: 80vh; max-height: 80dvh;
   display: flex; flex-direction: column; gap: 10px;
   box-shadow: 0 4px 20px rgba(0,0,0,0.3);
 }

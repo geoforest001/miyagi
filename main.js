@@ -1,4 +1,4 @@
-const APP_VER = 'js-v116';
+const APP_VER = 'js-v117';
 const fallbackLocation = [38.2688, 140.8721]; // 仙台市（宮城県庁）
 const fallbackZoom = 10;
 const currentLocationZoom = 15;
@@ -1589,25 +1589,47 @@ async function _idbOrphanSurveys(folderId) {
   });
 }
 
-/* 自動保存（debounce 500ms） */
+/* 調査の保存（即時）。保存できたら true、保存するものが無ければ null、失敗したら例外 */
+async function _saveSurveyNow() {
+  if (!_surveyName && !_totalPoints() && !_waypoints.length) return null;
+  const survey = {
+    id: _surveyId ?? undefined,
+    name: _surveyName || new Date().toLocaleString('ja-JP'),
+    folderId: _surveyFolderId ?? null,
+    startedAt: _surveyStartedAt || new Date().toISOString(),
+    savedAt: new Date().toISOString(),
+    segments: _trackSegments.map(s => s.map(p => ({ lat: p.lat, lng: p.lng, ts: p.ts }))),
+    waypoints: _waypoints.map(w => ({ lat: w.lat, lng: w.lng, comment: w.comment, ts: w.ts, photoData: w.photoData || null })),
+  };
+  const saved = await _idbPut(survey);
+  _surveyId = saved.id;
+  return true;
+}
+
+/* 自動保存（debounce 500ms）。失敗したときは画面に出す（10秒に1回まで） */
+let _lastSaveErrToast = 0;
 function _autoSaveSurvey() {
   clearTimeout(_autoSaveTimer);
   _autoSaveTimer = setTimeout(async () => {
-    if (!_surveyName && !_totalPoints() && !_waypoints.length) return;
-    try {
-      const survey = {
-        id: _surveyId ?? undefined,
-        name: _surveyName || new Date().toLocaleString('ja-JP'),
-        folderId: _surveyFolderId ?? null,
-        startedAt: _surveyStartedAt || new Date().toISOString(),
-        savedAt: new Date().toISOString(),
-        segments: _trackSegments.map(s => s.map(p => ({ lat: p.lat, lng: p.lng, ts: p.ts }))),
-        waypoints: _waypoints.map(w => ({ lat: w.lat, lng: w.lng, comment: w.comment, ts: w.ts, photoData: w.photoData || null })),
-      };
-      const saved = await _idbPut(survey);
-      _surveyId = saved.id;
-    } catch (e) { console.error('自動保存失敗:', e); }
+    try { await _saveSurveyNow(); }
+    catch (e) {
+      console.error('自動保存失敗:', e);
+      if (Date.now() - _lastSaveErrToast > 10000) {
+        _lastSaveErrToast = Date.now();
+        toast('⚠️ 保存に失敗しました: ' + (e && e.message ? e.message : e), 5000);
+      }
+    }
   }, 500);
+}
+
+/* ファイル保存（Android対策: リンクをDOMに追加してクリックし、少し後で解放する） */
+function _downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60000);
 }
 
 /* 画像を最大1200pxにリサイズしてJPEG base64で返す */
@@ -1701,7 +1723,7 @@ async function _showSurveyManager() {
   let surveys, folders;
   try {
     [surveys, folders] = await Promise.all([_idbGetAll(), _idbGetAllFolders()]);
-  } catch (_) { toast('履歴の読み込みに失敗しました', 2000); return; }
+  } catch (e) { console.error(e); toast('履歴の読み込みに失敗しました: ' + (e && e.message ? e.message : e), 5000); return; }
 
   const ov = document.createElement('div');
   ov.className = 'survey-overlay';
@@ -1739,22 +1761,29 @@ async function _showSurveyManager() {
     }
     const unclassified = surveys.filter(s => !s.folderId);
     if (unclassified.length) {
-      html += `<div class="survey-folder-header"><span>📁 未分類</span></div>`;
+      html += `<div class="survey-folder-header">
+        <span>📁 未分類</span>
+        <div class="survey-folder-actions">
+          <button class="survey-hbtn" data-folder-id="" data-action="folder-zip">📥 ZIPダウンロード</button>
+        </div>
+      </div>`;
       html += unclassified.map(renderSurveyRow).join('');
     }
     if (!html) html = '<div class="survey-empty">保存された調査はありません</div>';
     return html;
   };
 
+  // 入力途中の調査名・フォルダ選択（フォルダを作って画面を作り直しても消えないように保持）
+  let draftName = _surveyName, draftFolder = _surveyFolderId;
   const folderOptions = () => folders.map(f =>
-    `<option value="${f.id}" ${_surveyFolderId === f.id ? 'selected' : ''}>${esc(f.name)}</option>`
+    `<option value="${f.id}" ${draftFolder === f.id ? 'selected' : ''}>${esc(f.name)}</option>`
   ).join('');
 
   const buildContent = () => {
     const curHtml = hasCurrent ? `
       <div class="survey-section-title">現在の調査</div>
       <div class="survey-cur-row">
-        <input id="surveyNameInp" type="text" placeholder="調査名（未設定）" maxlength="40" value="${esc(_surveyName)}">
+        <input id="surveyNameInp" type="text" placeholder="調査名（未設定）" maxlength="40" value="${esc(draftName)}">
       </div>
       <div class="survey-cur-row">
         <select id="surveyFolderSel" class="survey-folder-sel">
@@ -1777,6 +1806,9 @@ async function _showSurveyManager() {
   refresh();
 
   function bindEvents() {
+    const nameInp = ov.querySelector('#surveyNameInp'), folderSel = ov.querySelector('#surveyFolderSel');
+    if (nameInp) nameInp.oninput = () => { draftName = nameInp.value; };
+    if (folderSel) folderSel.onchange = () => { draftFolder = folderSel.value ? parseInt(folderSel.value) : null; };
     ov.querySelector('#surveyManagerClose').onclick = () => ov.remove();
     ov.onclick = e => { if (e.target === ov) ov.remove(); };
 
@@ -1784,7 +1816,7 @@ async function _showSurveyManager() {
       const btn = ov.querySelector('#newFolderBtn');
       const row = document.createElement('div');
       row.className = 'survey-cur-row';
-      row.innerHTML = `<input id="newFolderInp" type="text" placeholder="フォルダ名を入力" maxlength="40" style="flex:1">
+      row.innerHTML = `<input id="newFolderInp" type="text" placeholder="フォルダ名を入力" maxlength="40" enterkeyhint="done" style="flex:1">
         <button id="newFolderCancel" class="survey-hbtn">✕</button>
         <button id="newFolderOk" class="survey-ok survey-hbtn">作成</button>`;
       btn.replaceWith(row);
@@ -1793,9 +1825,16 @@ async function _showSurveyManager() {
       const doCreate = async () => {
         const name = inp.value.trim();
         if (!name) { inp.focus(); return; }
-        const folder = await _idbPutFolder({ name, createdAt: new Date().toISOString() });
-        folders.push(folder);
-        refresh();
+        try {
+          const folder = await _idbPutFolder({ name, createdAt: new Date().toISOString() });
+          folders.push(folder);
+          draftFolder = folder.id;   // 作ったフォルダを選択状態にする
+          refresh();
+          toast(`フォルダ「${name}」を作成しました`, 2000);
+        } catch (e) {
+          console.error(e);
+          toast('フォルダを作成できませんでした: ' + (e && e.message ? e.message : e), 5000);
+        }
       };
       row.querySelector('#newFolderOk').onclick = doCreate;
       row.querySelector('#newFolderCancel').onclick = refresh;
@@ -1803,14 +1842,21 @@ async function _showSurveyManager() {
     };
 
     if (hasCurrent) {
-      ov.querySelector('#surveyNameSave').onclick = () => {
+      ov.querySelector('#surveyNameSave').onclick = async () => {
         const n = ov.querySelector('#surveyNameInp').value.trim();
         const fid = ov.querySelector('#surveyFolderSel').value;
         if (n) { _surveyName = n; if (!_surveyStartedAt) _surveyStartedAt = new Date().toISOString(); }
         _surveyFolderId = fid ? parseInt(fid) : null;
-        _autoSaveSurvey();
-        toast('調査を保存しました', 1500);
-        ov.remove(); _buildTrackCtrl();
+        clearTimeout(_autoSaveTimer);
+        try {
+          await _saveSurveyNow();
+          const fname = folders.find(f => f.id === _surveyFolderId)?.name || '未分類';
+          toast(`保存しました（${_surveyName || '調査名なし'} ／ ${fname}）`, 3000);
+          ov.remove(); _buildTrackCtrl();
+        } catch (e) {
+          console.error(e);
+          toast('保存に失敗しました: ' + (e && e.message ? e.message : e), 5000);
+        }
       };
     }
 
@@ -1836,10 +1882,11 @@ async function _showSurveyManager() {
         ov.querySelector('#surveyGroupedList').innerHTML = renderGrouped();
 
       } else if (action === 'folder-zip') {
-        const fid = parseInt(btn.dataset.folderId);
-        const fs  = surveys.filter(s => s.folderId === fid);
+        const raw = btn.dataset.folderId;
+        const fid = raw === '' ? null : parseInt(raw);
+        const fs  = surveys.filter(s => (s.folderId ?? null) === fid);
         const folder = folders.find(f => f.id === fid);
-        _exportFolderZip(fs, folder?.name || 'フォルダ');
+        _exportFolderZip(fs, fid === null ? '未分類' : (folder?.name || 'フォルダ'));
 
       } else if (action === 'folder-del') {
         const fid = parseInt(btn.dataset.folderId);
@@ -1943,10 +1990,8 @@ function _buildSurveyZipContent(survey) {
 
 /* 個別 GPX 書き出し */
 function _exportSurveyGPX(survey) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([_buildGPX(survey)], { type: 'application/gpx+xml' }));
-  a.download = `${new Date(survey.startedAt).toISOString().slice(0,10)}_${survey.name.replace(/[^\w぀-鿿]/g,'_')}.gpx`;
-  a.click();
+  _downloadBlob(new Blob([_buildGPX(survey)], { type: 'application/gpx+xml' }),
+    `${new Date(survey.startedAt).toISOString().slice(0,10)}_${survey.name.replace(/[^\w぀-鿿]/g,'_')}.gpx`);
 }
 function _exportCurrentGPX() {
   if (!_totalPoints() && !_waypoints.length) { toast('記録がありません', 1500); return; }
@@ -1977,12 +2022,9 @@ async function _exportFolderZip(surveys, folderName) {
       }
     }
     const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${folderName.replace(/[^\w぀-鿿]/g, '_')}_${new Date().toISOString().slice(0, 10)}.zip`;
-    a.click();
-    toast('ZIPダウンロード完了', 2000);
-  } catch (e) { toast('ZIP作成に失敗しました', 2000); console.error(e); }
+    _downloadBlob(blob, `${folderName.replace(/[^\w぀-鿿]/g, '_')}_${new Date().toISOString().slice(0, 10)}.zip`);
+    toast('ZIPを保存しました（端末のダウンロードに入ります）', 3000);
+  } catch (e) { toast('ZIP作成に失敗しました: ' + (e && e.message ? e.message : e), 5000); console.error(e); }
 }
 
 function _currentSeg() { return _trackSegments.length ? _trackSegments[_trackSegments.length - 1] : null; }
